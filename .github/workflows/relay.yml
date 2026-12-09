@@ -1,0 +1,164 @@
+name: relay-roe
+
+# Читає сайт Рівнеобленерго (його IP Cloudflare не пускає) і передає дані у Worker бота.
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # графік
+    - cron: "20 */3 * * *"   # планові роботи (Дубно)
+    - cron: "50 2 * * *"     # планові роботи + села (раз на добу)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "schedule | works | works-villages"
+        default: "schedule"
+
+concurrency:
+  group: relay-${{ github.event.inputs.mode || github.event.schedule || 'x' }}
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      WORKER_URL: ${{ secrets.WORKER_URL }}
+      RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+      MODE: ${{ github.event.inputs.mode || (github.event.schedule == '*/10 * * * *' && 'schedule') || (github.event.schedule == '50 2 * * *' && 'works-villages') || 'works' }}
+    steps:
+      - name: Передати дані ROE у Worker
+        run: |
+          node --input-type=module - <<'EOF_RELAY'
+          // Ретранслятор ROE -> Worker. Запускається в GitHub Actions (або вручну: node relay.mjs schedule|works|works-villages).
+          // ROE не пускає IP Cloudflare, тому сайт читаємо звідси, а Worker лише розбирає й зберігає.
+          // Потрібні змінні: WORKER_URL, RELAY_SECRET. Необов'язково: HROMADAS (типово найближчі громади).
+
+          const WORKER = (process.env.WORKER_URL || "").replace(/\/+$/, "");
+          const SECRET = process.env.RELAY_SECRET || "";
+          const MODE = process.argv[2] || process.env.MODE || "schedule";
+          const HROMADAS = (process.env.HROMADAS || "62,70,66,75,69,63,73").split(",").map((x) => x.trim()).filter(Boolean);
+          const SCHEDULE_URL = "https://www.roe.vsei.ua/disconnections/";
+          const PLANNED_URL = "https://www.roe.vsei.ua/planovi-vidklyuchennya";
+          const DUBNO_ID = "1138";
+          const UA = "Mozilla/5.0 (compatible; svitlo-dubno-relay/1.0; +https://t.me/dubno_monitor)";
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          if (!WORKER || !SECRET) { console.error("Не задано WORKER_URL або RELAY_SECRET"); process.exit(2); }
+
+          async function retry(label, fn, attempts = 3) {
+            let last;
+            for (let i = 1; i <= attempts; i++) {
+              try { return await fn(); } catch (e) { last = e; console.error(`${label}: спроба ${i}/${attempts}: ${e.message}`); }
+              if (i < attempts) await sleep(2000 * i);
+            }
+            throw new Error(`${label}: ${last?.message ?? last}`);
+          }
+
+          async function getPage(url) {
+            const r = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(30_000) });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            if (!new URL(r.url).hostname.endsWith("roe.vsei.ua")) throw new Error("переадресація на чужий сайт");
+            const t = await r.text();
+            if (t.length > 2_000_000) throw new Error("відповідь завелика");
+            return t;
+          }
+
+          async function sendToWorker(path, body) {
+            const r = await fetch(WORKER + path, {
+              method: "POST",
+              headers: { "content-type": "application/json", "X-Relay-Secret": SECRET },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(60_000),
+            });
+            const j = await r.json().catch(() => null);
+            if (!r.ok || !j?.ok) throw new Error(`Worker ${path}: HTTP ${r.status} ${JSON.stringify(j)?.slice(0, 300)}`);
+            return j;
+          }
+
+          // ---------------------------------------------------------------- графік
+
+          async function runSchedule() {
+            const page = await retry("сторінка графіка", () => getPage(SCHEDULE_URL));
+            const res = await retry("передача у Worker", () => sendToWorker("/relay/schedule", { page }), 2);
+            console.log("графік передано:", JSON.stringify(res));
+          }
+
+          // ---------------------------------------------------------------- планові роботи
+
+          const ent = (s) => s.replace(/&(amp|lt|gt|quot|apos|nbsp|#39);/gi, (m, e) =>
+            ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", "#39": "'" }[e.toLowerCase()]));
+
+          function pageParams(page) {
+            for (const tag of page.match(/<[^>]*class="[^"]*planned_outages_search[^"]*"[^>]*>/g) ?? []) {
+              const attrs = {};
+              for (const m of tag.matchAll(/data-(ajax-url|nonce)="([^"]+)"/g)) attrs[m[1]] = m[2];
+              if (attrs["ajax-url"] && attrs.nonce) {
+                const url = ent(attrs["ajax-url"]);
+                if (!/^https:\/\/(www\.)?roe\.vsei\.ua\//.test(url)) throw new Error(`чужа адреса запитів ${url}`);
+                return [url, ent(attrs.nonce)];
+              }
+            }
+            throw new Error("на сторінці немає форми пошуку (змінилась структура?)");
+          }
+
+          function pageCities(page) {
+            const re = /<button[^>]*class="planned_outages_search-city-option"[^>]*data-id="(\d+)"[^>]*data-otg-id="(\d+)"[^>]*>([^<]+)<\/button>/g;
+            return [...page.matchAll(re)].map((m) => [m[1], m[2], ent(m[3]).trim()]);
+          }
+
+          async function post(url, data) {
+            const r = await fetch(url, {
+              method: "POST",
+              headers: { "User-Agent": UA, "content-type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams(data),
+              signal: AbortSignal.timeout(30_000),
+            });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const j = await r.json();
+            if (!j?.success || typeof j.data !== "object" || j.data === null) throw new Error(`відмова сервера ${JSON.stringify(j).slice(0, 120)}`);
+            return j.data;
+          }
+
+          async function crawlCity(url, nonce, cityId, place, fragments) {
+            const d = await retry(`вулиці (${place})`, () => post(url, { action: "planned_outages_search_streets", nonce, city_id: cityId }));
+            const ids = (Array.isArray(d.streets) ? d.streets : []).map((s) => String(s?.id ?? "")).filter((s) => /^\d+$/.test(s));
+            if (!ids.length && cityId === DUBNO_ID) throw new Error("порожній перелік вулиць Дубна");
+            for (const sid of ids) {
+              await sleep(700);
+              const r = await retry(`${place}, вулиця ${sid}`, () => post(url, { action: "planned_outages_search_outages", nonce, city_id: cityId, street_id: sid }));
+              const html = String(r.html ?? "");
+              if (html.includes("<table")) fragments.push({ place, html });   // порожні відповіді («не знайдено») не передаємо
+            }
+            return ids.length;
+          }
+
+          async function runWorks(withVillages) {
+            const page = await retry("сторінка планових робіт", () => getPage(PLANNED_URL));
+            const [url, nonce] = pageParams(page);
+            const fragments = [];
+            // Дубно — строго: будь-який збій = нічого не передаємо, у Worker лишаються попередні дані
+            let checked = await crawlCity(url, nonce, DUBNO_ID, "Дубно", fragments);
+            let villagesFailed = 0, villagesTotal = 0;
+            if (withVillages) {
+              const villages = pageCities(page).filter(([cid, otg]) => HROMADAS.includes(otg) && cid !== DUBNO_ID);
+              if (!villages.length) throw new Error("на сторінці не знайшов сіл обраних громад");
+              villagesTotal = villages.length;
+              for (const [cid, , name] of villages) {
+                try { checked += await crawlCity(url, nonce, cid, name, fragments); }
+                catch (e) { villagesFailed++; console.error(`село ${name} пропущено: ${e.message}`); }
+              }
+              if (villagesFailed >= villagesTotal) throw new Error("жодне село не відповіло");
+            }
+            const res = await retry("передача у Worker", () => sendToWorker("/relay/works", { villages: withVillages, checked, fragments }), 2);
+            console.log(`планові роботи передано: вулиць ${checked}, з роботами ${fragments.length}, сіл не вийшло ${villagesFailed}/${villagesTotal}`, JSON.stringify(res));
+          }
+
+          try {
+            if (MODE === "schedule") await runSchedule();
+            else if (MODE === "works") await runWorks(false);
+            else if (MODE === "works-villages") await runWorks(true);
+            else throw new Error(`невідомий режим ${MODE}`);
+          } catch (e) {
+            console.error("ПОМИЛКА:", e.message);
+            process.exit(1);
+          }
+          EOF_RELAY
