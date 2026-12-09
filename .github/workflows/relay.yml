@@ -108,7 +108,7 @@ jobs:
           async function post(url, data) {
             const r = await fetch(url, {
               method: "POST",
-              headers: { "User-Agent": UA, "content-type": "application/x-www-form-urlencoded" },
+              headers: { "User-Agent": UA, "content-type": "application/x-www-form-urlencoded", "Accept": "application/json, text/javascript, */*; q=0.01", "Origin": "https://www.roe.vsei.ua", "Referer": PLANNED_URL, "X-Requested-With": "XMLHttpRequest", "Accept-Language": "uk-UA,uk;q=0.9" },
               body: new URLSearchParams(data),
               signal: AbortSignal.timeout(30_000),
             });
@@ -131,7 +131,7 @@ jobs:
             return ids.length;
           }
 
-          async function runWorks(withVillages) {
+          async function runWorksOnce(withVillages) {
             const page = await retry("сторінка планових робіт", () => getPage(PLANNED_URL));
             const [url, nonce] = pageParams(page);
             const fragments = [];
@@ -150,6 +150,16 @@ jobs:
             }
             const res = await retry("передача у Worker", () => sendToWorker("/relay/works", { villages: withVillages, checked, fragments }), 2);
             console.log(`планові роботи передано: вулиць ${checked}, з роботами ${fragments.length}, сіл не вийшло ${villagesFailed}/${villagesTotal}`, JSON.stringify(res));
+          }
+
+          // обхід робить кілька спроб: ROE інколи відповідає 403, тоді беремо свіжу сторінку з новим токеном і пробуємо знову
+          async function runWorks(withVillages) {
+            let last;
+            for (let i = 1; i <= 3; i++) {
+              try { return await runWorksOnce(withVillages); } catch (e) { last = e; console.error(`обхід, спроба ${i}/3: ${e.message}`); }
+              if (i < 3) await sleep(45_000 * i);
+            }
+            throw last;
           }
 
           try {
